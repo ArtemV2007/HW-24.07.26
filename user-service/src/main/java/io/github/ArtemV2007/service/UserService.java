@@ -7,6 +7,7 @@ import io.github.ArtemV2007.model.User;
 import io.github.ArtemV2007.repository.UserRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.cloud.client.circuitbreaker.CircuitBreakerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
@@ -19,16 +20,22 @@ import java.util.stream.Collectors;
 @Service
 public class UserService {
 
-    // Инициализируем стандартный логгер SLF4J
     private static final Logger logger = LoggerFactory.getLogger(UserService.class);
 
     private final UserRepository userRepository;
     private final KafkaTemplate<String, Object> kafkaTemplate;
+    // Внедряем фабрику Circuit Breaker для создания предохранителей
+    private final CircuitBreakerFactory<?, ?> circuitBreakerFactory;
+
     private static final String TOPIC = "user-events";
 
-    public UserService(UserRepository userRepository, KafkaTemplate<String, Object> kafkaTemplate) {
+    // Spring автоматически внедрит все три зависимости через конструктор
+    public UserService(UserRepository userRepository,
+                       KafkaTemplate<String, Object> kafkaTemplate,
+                       CircuitBreakerFactory<?, ?> circuitBreakerFactory) {
         this.userRepository = userRepository;
         this.kafkaTemplate = kafkaTemplate;
+        this.circuitBreakerFactory = circuitBreakerFactory;
     }
 
     @Transactional
@@ -39,7 +46,20 @@ public class UserService {
         user.setAge(dto.age());
 
         User savedUser = userRepository.save(user);
-        kafkaTemplate.send(TOPIC, new UserEvent("CREATE", savedUser.getEmail()));
+
+        // ИСПРАВЛЕНО: Оборачиваем отправку в Kafka в Circuit Breaker предохранитель
+        circuitBreakerFactory.create("kafkaCircuitBreaker").run(
+                () -> {
+                    kafkaTemplate.send(TOPIC, new UserEvent("CREATE", savedUser.getEmail()));
+                    return null;
+                },
+                throwable -> {
+                    // Запасной план (Fallback): если Kafka лежит, логируем ошибку, но не прерываем работу
+                    logger.error("Circuit Breaker сработал! Не удалось отправить событие CREATE в Kafka: {}", throwable.getMessage());
+                    return null;
+                }
+        );
+
         return mapToResponseDTO(savedUser);
     }
 
@@ -79,7 +99,6 @@ public class UserService {
         try {
             updateUser(id, new UserRequestDTO(newName, newEmail, newAge));
         } catch (ResponseStatusException e) {
-            // ИСПРАВЛЕНО: заменено System.out на logger.error
             logger.error("Ошибка при обновлении пользователя в консольном режиме: {}", e.getReason());
         }
     }
@@ -90,7 +109,18 @@ public class UserService {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Пользователь с ID " + id + " не найден!"));
 
         userRepository.deleteById(id);
-        kafkaTemplate.send(TOPIC, new UserEvent("DELETE", user.getEmail()));
+
+        // ИСПРАВЛЕНО: Оборачиваем отправку DELETE события в Circuit Breaker предохранитель
+        circuitBreakerFactory.create("kafkaCircuitBreaker").run(
+                () -> {
+                    kafkaTemplate.send(TOPIC, new UserEvent("DELETE", user.getEmail()));
+                    return null;
+                },
+                throwable -> {
+                    logger.error("Circuit Breaker сработал! Не удалось отправить событие DELETE в Kafka: {}", throwable.getMessage());
+                    return null;
+                }
+        );
     }
 
     private UserResponseDTO mapToResponseDTO(User user) {
