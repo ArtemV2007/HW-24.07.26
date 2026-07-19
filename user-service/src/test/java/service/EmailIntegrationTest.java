@@ -21,8 +21,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest // Поднимает полный контекст приложения
-@AutoConfigureMockMvc // Настраивает инструмент MockMvc для отправки HTTP-запросов
+// ИСПРАВЛЕНО: Добавлены свойства, отключающие обращение к Config Server и Eureka во время тестов
+@SpringBootTest(properties = {
+        "spring.cloud.config.enabled=false",
+        "eureka.client.enabled=false"
+})
+@AutoConfigureMockMvc
 class EmailIntegrationTest {
 
     @Autowired
@@ -31,21 +35,21 @@ class EmailIntegrationTest {
     @Autowired
     private ObjectMapper objectMapper;
 
-    // 1. Регистрируем расширение GreenMail (встроенный тестовый SMTP-сервер)
     @RegisterExtension
     static GreenMailExtension greenMail = new GreenMailExtension(ServerSetupTest.SMTP)
             .withConfiguration(GreenMailConfiguration.aConfig().withUser("test", "test"))
-            .withPerMethodLifecycle(true); // Сбрасывает почтовый ящик перед каждым тестом
+            .withPerMethodLifecycle(true);
 
-    // 2. Переопределяем параметры подключения к почте динамическими портами GreenMail
     @DynamicPropertySource
     static void configureMailProperties(DynamicPropertyRegistry registry) {
         registry.add("spring.mail.host", () -> greenMail.getSmtp().getBindTo());
         registry.add("spring.mail.port", () -> greenMail.getSmtp().getPort());
         registry.add("spring.mail.username", () -> "test");
         registry.add("spring.mail.password", () -> "test");
-        // Отключаем обязательную валидацию схемы БД для этого теста, если Postgres контейнер не запущен
+
+        // Гарантируем, что тест не упадет без базы данных и Kafka
         registry.add("spring.jpa.hibernate.ddl-auto", () -> "none");
+        registry.add("spring.kafka.bootstrap-servers", () -> "localhost:9092");
     }
 
     @Test
@@ -55,19 +59,17 @@ class EmailIntegrationTest {
         String targetEmail = "welcome-user@example.com";
         UserEvent event = new UserEvent("CREATE", targetEmail);
 
-        // Act - шлем POST запрос на прямое уведомление
+        // Act
         mockMvc.perform(post("/api/notifications/send")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(event)))
                 .andExpect(status().isOk());
 
-        // Assert - проверяем, дошло ли письмо на SMTP сервер
+        // Assert
         MimeMessage[] receivedMessages = greenMail.getReceivedMessages();
-        assertEquals(1, receivedMessages.length, "Должно быть получено ровно 1 письмо");
+        assertEquals(1, receivedMessages.length);
 
         MimeMessage message = receivedMessages[0];
-
-        // Проверяем получателя, тему и текст
         assertEquals(targetEmail, message.getAllRecipients()[0].toString());
         assertEquals("Добро пожаловать!", message.getSubject());
 

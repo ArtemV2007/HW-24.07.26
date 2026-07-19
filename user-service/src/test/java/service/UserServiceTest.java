@@ -6,6 +6,7 @@ import io.github.ArtemV2007.dto.UserResponseDTO;
 import io.github.ArtemV2007.model.User;
 import io.github.ArtemV2007.repository.UserRepository;
 import io.github.ArtemV2007.service.UserService;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -13,6 +14,8 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.cloud.client.circuitbreaker.CircuitBreaker;
+import org.springframework.cloud.client.circuitbreaker.CircuitBreakerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -20,6 +23,7 @@ import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -31,10 +35,29 @@ class UserServiceTest {
     private UserRepository userRepository;
 
     @Mock
-    private KafkaTemplate<String, Object> kafkaTemplate; // Мокаем отправку сообщений в Kafka
+    private KafkaTemplate<String, Object> kafkaTemplate;
+
+    @Mock
+    private CircuitBreakerFactory<?, ?> circuitBreakerFactory; // Мокаем фабрику предохранителей
+
+    @Mock
+    private CircuitBreaker circuitBreaker; // Мокаем сам предохранитель
 
     @InjectMocks
     private UserService userService;
+
+    @BeforeEach
+    void init() {
+        // Обучаем фабрику всегда возвращать рабочий мок предохранителя при вызове .create(...)
+        lenient().when(circuitBreakerFactory.create(anyString())).thenReturn(circuitBreaker);
+
+        // Перехватываем лямбда-выражение, передаваемое в метод run(), и сразу выполняем его.
+        // Это заставит код внутри Circuit Breaker (отправку в Кафку) сработать в тестах напрямую.
+        lenient().when(circuitBreaker.run(any(), any())).thenAnswer(invocation -> {
+            Supplier<?> supplier = invocation.getArgument(0);
+            return supplier.get();
+        });
+    }
 
     @Test
     @DisplayName("Создание пользователя должно корректно сохранять объект через репозиторий, отправлять событие в Kafka и возвращать DTO")
@@ -52,15 +75,16 @@ class UserServiceTest {
 
         // Assert
         assertNotNull(responseDto);
-        assertEquals(1L, responseDto.id());
-        assertEquals("Иван", responseDto.name());
+        assertEquals(1L, responseDto.getId());
+        assertEquals("Иван", responseDto.getName());
 
         // Проверяем сохранение в БД
         ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
         verify(userRepository, times(1)).save(userCaptor.capture());
         assertEquals("Иван", userCaptor.getValue().getName());
 
-        // Проверяем отправку события в Kafka
+        // Проверяем, что предохранитель создавался, и событие улетело в Kafka топик
+        verify(circuitBreakerFactory, times(1)).create("kafkaCircuitBreaker");
         verify(kafkaTemplate, times(1)).send(eq("user-events"), eq(new UserEvent("CREATE", "ivan@example.com")));
     }
 
@@ -80,7 +104,7 @@ class UserServiceTest {
 
         // Assert
         assertNotNull(responseDto);
-        assertEquals(userId, responseDto.id());
+        assertEquals(userId, responseDto.getId());
         verify(userRepository, times(1)).findById(userId);
     }
 
@@ -158,7 +182,6 @@ class UserServiceTest {
         User user = new User("Клон", "clone@mail.com", 50);
         user.setId(userId);
 
-        // Наш обновленный сервис теперь сначала ищет пользователя через findById
         when(userRepository.findById(userId)).thenReturn(Optional.of(user));
 
         // Act
@@ -166,6 +189,7 @@ class UserServiceTest {
 
         // Assert
         verify(userRepository, times(1)).deleteById(userId);
+        verify(circuitBreakerFactory, times(1)).create("kafkaCircuitBreaker");
         verify(kafkaTemplate, times(1)).send(eq("user-events"), eq(new UserEvent("DELETE", "clone@mail.com")));
     }
 

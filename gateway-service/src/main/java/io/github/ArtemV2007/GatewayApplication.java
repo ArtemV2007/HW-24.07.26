@@ -1,4 +1,4 @@
-package io.github.ArtemV2007.gateway;
+package io.github.ArtemV2007;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
